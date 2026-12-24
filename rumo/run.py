@@ -2,7 +2,7 @@
 
 Port 8766 is only for the Mac: pairing, sending the program, and asking how it goes. The program itself answers on 8765.
 """
-import base64, hashlib, hmac, ipaddress, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time
+import base64, hashlib, hmac, ipaddress, json, os, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DATA = os.environ.get("BOX_DATA", "/data")
@@ -100,6 +100,32 @@ class Box:
             self.run()
         return 200, {"ok": True}
 
+    def ring(self, body, post=None):
+        """A notification on Marlon's iPhone, through the Home Assistant app. This is all that Rumo can ask of Home Assistant."""
+        key = os.environ.get("SUPERVISOR_TOKEN")
+        if not key:
+            return 200, {"error": "Home Assistant isn’t here."}
+
+        try:      # the name isn't always known on the host's network; the address is fixed
+            host = socket.gethostbyname("supervisor")
+        except OSError:
+            host = "172.30.32.2"
+
+        def ask(path, data=None):
+            r = urllib.request.Request("http://%s/core/api/" % host + path, data=None if data is None else json.dumps(data).encode(), headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=8) as f:
+                return json.loads(f.read() or b"null")
+        ask = post or ask
+        try:
+            names = [n for d in ask("services") if d.get("domain") == "notify" for n in d.get("services", {}) if n.startswith("mobile_app_") and "marlon" in n.lower() and "mac" not in n.lower()]
+            if not names:
+                return 200, {"error": "The Home Assistant app isn’t on your iPhone yet, or may not notify."}
+            for n in names[:3]:
+                ask("services/notify/" + n, {"title": str(body.get("title") or "Rumo")[:80], "message": str(body.get("body") or "")[:300], "data": {"push": {"interruption-level": "time-sensitive"}, "url": "rumo://now"}})
+            return 200, {"ok": True}
+        except (OSError, ValueError) as e:
+            return 200, {"error": "Home Assistant didn’t take it: " + str(e)[:80]}
+
     def halt(self):
         with lock:
             self.kill()
@@ -186,7 +212,7 @@ def handler(box):
                 if not token or not hmac.compare_digest(given.encode(), token.encode()):
                     return self.reply(401, {"error": "Not paired."})
                 body = json.loads(self.rfile.read(n) or b"{}")
-                todo = {"/put": lambda: box.put(body), "/start": lambda: box.start(body), "/halt": box.halt, "/state": box.state}.get(self.path)
+                todo = {"/put": lambda: box.put(body), "/start": lambda: box.start(body), "/halt": box.halt, "/ring": lambda: box.ring(body), "/state": box.state}.get(self.path)
                 return self.reply(*todo()) if todo else self.reply(404, {"error": "Not found."})
             except (ValueError, TypeError, AttributeError):
                 return self.reply(400, {"error": "Bad request."})
